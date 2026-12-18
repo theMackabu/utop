@@ -1,0 +1,32 @@
+name: Build
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Ensure the Metal toolchain is available
+        run: xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build and package
+        run: ./scripts/package.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: utop-macos-arm64
+          path: dist/*.dmg
+          if-no-files-found: error
