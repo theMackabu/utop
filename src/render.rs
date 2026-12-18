@@ -1109,6 +1109,8 @@ let tabs: Vec<_> = self
                 }
                 Column::DiskRead => cell(column).child(mono_text(rate(shown.disk_read))),
                 Column::DiskWrite => cell(column).child(mono_text(rate(shown.disk_write))),
+                Column::NetDown => cell(column).child(mono_text(rate(shown.net_down))),
+                Column::NetUp => cell(column).child(mono_text(rate(shown.net_up))),
                 Column::CpuTime => dim(cell(column)).child(mono_text(cpu_time(row.cpu_time_ms))),
                 Column::Threads => dim(cell(column)).child(mono_text(if row.threads == 0 {
                     "–".to_string()
@@ -1342,6 +1344,10 @@ let tabs: Vec<_> = self
 
         let cpu_max = history.peak_cpu.max(100.);
         let mem_max = history.peak_mem.max(1) as f32 * 1.1;
+        let rate_max = |data: &std::collections::VecDeque<f32>| {
+            data.iter().fold(64. * 1024., |max: f32, v| max.max(*v)) * 1.1
+        };
+        let (disk_max, net_max) = (rate_max(&history.disk), rate_max(&history.net));
         let parent = row
             .ppid
             .and_then(|ppid| self.row_by_pid(ppid))
@@ -1484,6 +1490,22 @@ let tabs: Vec<_> = self
                 mem_max,
                 GREEN,
             ))
+            .child(graph(
+                "Disk",
+                format!("R {}", rate(row.disk_read)),
+                format!("W {}", rate(row.disk_write)),
+                history.disk.iter().copied().collect(),
+                disk_max,
+                YELLOW,
+            ))
+            .child(graph(
+                "Network",
+                format!("↓ {}", rate(row.net_down)),
+                format!("↑ {}", rate(row.net_up)),
+                history.net.iter().copied().collect(),
+                net_max,
+                ACCENT,
+            ))
             .child(
                 section()
                     .child(pair("User", row.user.to_string()))
@@ -1497,8 +1519,6 @@ let tabs: Vec<_> = self
                     ))
                     .child(pair("Started", local_time(row.start_time)))
                     .child(pair("CPU time", cpu_time(row.cpu_time_ms)))
-                    .child(pair("Disk read", rate(row.disk_read)))
-                    .child(pair("Disk written", rate(row.disk_write)))
                     .child(pair("GPU", format!("{:.1}%", row.gpu))),
             )
             .when_some(parent, |el, (parent_pid, name)| {

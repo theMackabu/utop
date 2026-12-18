@@ -24,10 +24,11 @@ pub enum Tab {
     Memory,
     Disk,
     Gpu,
+    Network,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Cpu, Tab::Memory, Tab::Disk, Tab::Gpu];
+    pub const ALL: [Tab; 5] = [Tab::Cpu, Tab::Memory, Tab::Disk, Tab::Gpu, Tab::Network];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -35,6 +36,7 @@ impl Tab {
             Tab::Memory => "Memory",
             Tab::Disk => "Disk",
             Tab::Gpu => "GPU",
+            Tab::Network => "Network",
         }
     }
 
@@ -45,6 +47,7 @@ impl Tab {
             Tab::Memory => &[Name, Memory, Threads, Cpu, Pid, User],
             Tab::Disk => &[Name, DiskRead, DiskWrite, Cpu, Pid, User],
             Tab::Gpu => &[Name, Gpu, Cpu, Memory, Pid, User],
+            Tab::Network => &[Name, NetDown, NetUp, Cpu, Pid, User],
         }
     }
 
@@ -54,6 +57,7 @@ impl Tab {
             Tab::Memory => Column::Memory,
             Tab::Disk => Column::DiskWrite,
             Tab::Gpu => Column::Gpu,
+            Tab::Network => Column::NetDown,
         }
     }
 }
@@ -68,6 +72,8 @@ pub enum Column {
     Memory,
     DiskRead,
     DiskWrite,
+    NetDown,
+    NetUp,
     Pid,
     User,
 }
@@ -82,6 +88,8 @@ impl Column {
             Column::Memory => "Memory",
             Column::DiskRead => "Read",
             Column::DiskWrite => "Written",
+            Column::NetDown => "Received",
+            Column::NetUp => "Sent",
             Column::Gpu => "% GPU",
             Column::Pid => "PID",
             Column::User => "User",
@@ -95,7 +103,7 @@ impl Column {
             Column::CpuTime => Some(92.),
             Column::Threads => Some(72.),
             Column::Memory => Some(92.),
-            Column::DiskRead | Column::DiskWrite => Some(104.),
+            Column::DiskRead | Column::DiskWrite | Column::NetDown | Column::NetUp => Some(104.),
             Column::Pid => Some(68.),
             Column::User => Some(120.),
         }
@@ -179,6 +187,8 @@ pub struct Totals {
     pub mem: u64,
     pub disk_read: f32,
     pub disk_write: f32,
+    pub net_down: f32,
+    pub net_up: f32,
     pub gpu: f32,
 }
 
@@ -189,6 +199,8 @@ impl Totals {
             mem: row.mem,
             disk_read: row.disk_read,
             disk_write: row.disk_write,
+            net_down: row.net_down,
+            net_up: row.net_up,
             gpu: row.gpu,
         }
     }
@@ -198,6 +210,8 @@ impl Totals {
         self.mem += other.mem;
         self.disk_read += other.disk_read;
         self.disk_write += other.disk_write;
+        self.net_down += other.net_down;
+        self.net_up += other.net_up;
         self.gpu += other.gpu;
     }
 }
@@ -224,6 +238,8 @@ pub struct SelectedHistory {
     pub mem: VecDeque<f32>,
     pub peak_cpu: f32,
     pub peak_mem: u64,
+    pub disk: VecDeque<f32>,
+    pub net: VecDeque<f32>,
 }
 
 pub struct ToolState {
@@ -250,6 +266,7 @@ pub enum Command {
     TabMemory,
     TabDisk,
     TabGpu,
+    TabNetwork,
     CycleInterval,
     ExpandAll,
     CollapseAll,
@@ -316,7 +333,7 @@ pub enum Dialog {
 }
 
 impl Command {
-    pub const ALL: [Command; 20] = [
+    pub const ALL: [Command; 21] = [
         Command::ExpandAll,
         Command::CollapseAll,
         Command::Quit,
@@ -333,6 +350,7 @@ impl Command {
         Command::TabMemory,
         Command::TabDisk,
         Command::TabGpu,
+        Command::TabNetwork,
         Command::CycleInterval,
         Command::OpenSettings,
         Command::Shortcuts,
@@ -355,6 +373,7 @@ impl Command {
             Command::TabMemory => "Show memory columns",
             Command::TabDisk => "Show disk columns",
             Command::TabGpu => "Show GPU columns",
+            Command::TabNetwork => "Show network columns",
             Command::CycleInterval => "Change sampling interval",
             Command::Palette => "Command palette",
             Command::OpenSettings => "Open settings",
@@ -380,6 +399,7 @@ impl Command {
             Command::TabMemory => "⌘2",
             Command::TabDisk => "⌘3",
             Command::TabGpu => "⌘4",
+            Command::TabNetwork => "⌘5",
             Command::Palette => "⌘K",
             Command::OpenSettings => "⌘,",
             Command::Shortcuts => "⌘/",
@@ -883,11 +903,20 @@ impl Workspace {
         self.counts = counts;
         self.snapshot = snapshot;
 
-        match self.selected_row().map(|row| (row.cpu, row.mem)) {
-            Some((cpu, mem)) => {
+        match self.selected_row().map(|row| {
+            (
+                row.cpu,
+                row.mem,
+                row.disk_read + row.disk_write,
+                row.net_down + row.net_up,
+            )
+        }) {
+            Some((cpu, mem, disk, net)) => {
                 let history = &mut self.selected_history;
                 push(&mut history.cpu, cpu);
                 push(&mut history.mem, mem as f32);
+                push(&mut history.disk, disk);
+                push(&mut history.net, net);
                 history.peak_cpu = history.peak_cpu.max(cpu);
                 history.peak_mem = history.peak_mem.max(mem);
             }
@@ -1183,6 +1212,7 @@ impl Workspace {
             Command::TabMemory => self.set_tab(Tab::Memory),
             Command::TabDisk => self.set_tab(Tab::Disk),
             Command::TabGpu => self.set_tab(Tab::Gpu),
+            Command::TabNetwork => self.set_tab(Tab::Network),
             Command::Palette => {
                 self.dialog = None;
                 self.open_palette();
@@ -1546,6 +1576,8 @@ fn compare(
         Column::Memory => ta.mem.cmp(&tb.mem),
         Column::DiskRead => ta.disk_read.total_cmp(&tb.disk_read),
         Column::DiskWrite => ta.disk_write.total_cmp(&tb.disk_write),
+        Column::NetDown => ta.net_down.total_cmp(&tb.net_down),
+        Column::NetUp => ta.net_up.total_cmp(&tb.net_up),
         Column::Gpu => ta.gpu.total_cmp(&tb.gpu),
         Column::CpuTime => a.cpu_time_ms.cmp(&b.cpu_time_ms),
         Column::Threads => a.threads.cmp(&b.threads),

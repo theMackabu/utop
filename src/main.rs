@@ -2,6 +2,7 @@
 compile_error!("utop only supports macOS");
 
 mod gpu;
+mod net;
 mod render;
 mod sampler;
 mod settings;
@@ -37,6 +38,7 @@ actions!(
         ShowMemory,
         ShowDisk,
         ShowGpu,
+        ShowNetwork,
         QuitProcess,
         ForceQuitProcess,
         SampleProcess,
@@ -116,6 +118,7 @@ fn register_actions(cx: &mut App) {
     command::<ShowMemory>(cx, Command::TabMemory);
     command::<ShowDisk>(cx, Command::TabDisk);
     command::<ShowGpu>(cx, Command::TabGpu);
+    command::<ShowNetwork>(cx, Command::TabNetwork);
     command::<QuitProcess>(cx, Command::Quit);
     command::<ForceQuitProcess>(cx, Command::ForceQuit);
     command::<SampleProcess>(cx, Command::Sample);
@@ -138,6 +141,7 @@ fn register_actions(cx: &mut App) {
         KeyBinding::new("cmd-2", ShowMemory, None),
         KeyBinding::new("cmd-3", ShowDisk, None),
         KeyBinding::new("cmd-4", ShowGpu, None),
+        KeyBinding::new("cmd-5", ShowNetwork, None),
         KeyBinding::new("cmd-backspace", QuitProcess, None),
         KeyBinding::new("cmd-alt-backspace", ForceQuitProcess, None),
         KeyBinding::new("cmd-s", SampleProcess, None),
@@ -180,6 +184,7 @@ fn register_actions(cx: &mut App) {
             MenuItem::action("Memory", ShowMemory),
             MenuItem::action("Disk", ShowDisk),
             MenuItem::action("GPU", ShowGpu),
+            MenuItem::action("Network", ShowNetwork),
             MenuItem::separator(),
             MenuItem::action("Pause or Resume Sampling", TogglePause),
         ]),

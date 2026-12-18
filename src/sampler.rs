@@ -25,6 +25,8 @@ pub struct ProcRow {
     pub restricted: bool,
     pub disk_read: f32,
     pub disk_write: f32,
+    pub net_down: f32,
+    pub net_up: f32,
     pub gpu: f32,
     pub start_time: u64,
 }
@@ -82,6 +84,8 @@ pub struct Sampler {
     last: Instant,
     gpu: crate::gpu::GpuReader,
     gpu_times: HashMap<u32, u64>,
+    net: crate::net::NetMonitor,
+    net_traffic: HashMap<u32, (u64, u64)>,
     tick: u32,
 }
 
@@ -98,6 +102,8 @@ impl Sampler {
             last: Instant::now(),
             gpu: crate::gpu::GpuReader::new(),
             gpu_times: HashMap::new(),
+            net: crate::net::NetMonitor::start(),
+            net_traffic: HashMap::new(),
             tick: 0,
         })
     }
@@ -121,6 +127,7 @@ impl Sampler {
         );
         self.networks.refresh(true);
         self.gpu.read(&mut self.gpu_times);
+        self.net.drain(&mut self.net_traffic);
         self.tick = self.tick.wrapping_add(1);
 
         let processes = self.sys.processes();
@@ -211,6 +218,8 @@ impl Sampler {
                 cpu_time_ms: p.accumulated_cpu_time(),
                 threads,
                 restricted: threads == 0,
+                net_down: self.net_traffic.get(&pid).map_or(0., |t| t.0 as f32 / elapsed),
+                net_up: self.net_traffic.get(&pid).map_or(0., |t| t.1 as f32 / elapsed),
                 disk_read: if first_seen { 0. } else { disk.read_bytes as f32 / elapsed },
                 disk_write: if first_seen { 0. } else { disk.written_bytes as f32 / elapsed },
                 gpu,
