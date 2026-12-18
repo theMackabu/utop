@@ -246,6 +246,7 @@ pub struct ToolState {
     pub tool: Tool,
     pub target: Option<(u32, SharedString)>,
     pub lines: Vec<SharedString>,
+    pub widest: usize,
     pub running: bool,
     generation: u64,
 }
@@ -568,6 +569,7 @@ impl Workspace {
                 tool: Tool::Sample,
                 target: None,
                 lines: Vec::new(),
+                widest: 0,
                 running: false,
                 generation: 0,
             },
@@ -1287,6 +1289,7 @@ impl Workspace {
                 .await;
             this.update(cx, |this, cx| {
                 if this.tool.generation == generation {
+                    this.tool.widest = widest(&lines);
                     this.tool.lines = lines;
                     this.tool.running = false;
                     this.tool_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -1552,6 +1555,14 @@ fn pid_starts_with(pid: u32, prefix: &str) -> bool {
         }
     }
     digits[start..].starts_with(prefix.as_bytes())
+}
+
+fn widest(lines: &[SharedString]) -> usize {
+    lines
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, line)| line.len())
+        .map_or(0, |(ix, _)| ix)
 }
 
 fn push(history: &mut VecDeque<f32>, value: f32) {

@@ -1,5 +1,5 @@
 use gpui::{
-    Context, Div, FontWeight, MouseButton, SharedString, Stateful, Window, div, prelude::*, px,
+    Context, Div, FontWeight, ListHorizontalSizingBehavior, MouseButton, SharedString, Stateful, Window, div, prelude::*, px,
     relative, rgb, rgba, uniform_list,
 };
 
@@ -1243,6 +1243,8 @@ let tabs: Vec<_> = self
                             }),
                         )
                         .size_full()
+                        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                        .with_width_from_item(Some(tool.widest))
                         .track_scroll(&self.tool_scroll),
                     )
                     .into_any_element(),
