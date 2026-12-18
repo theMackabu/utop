@@ -60,9 +60,9 @@ fn with_workspace(
 ) {
     cx.defer(move |cx| {
         let handle = cx
-            .active_window()
-            .or_else(|| cx.windows().first().copied())
-            .and_then(|window| window.downcast::<Workspace>());
+            .windows()
+            .into_iter()
+            .find_map(|window| window.downcast::<Workspace>());
         if let Some(handle) = handle {
             handle
                 .update(cx, |workspace, window, cx| {
@@ -70,6 +70,14 @@ fn with_workspace(
                     cx.notify();
                 })
                 .ok();
+        }
+    });
+}
+
+fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window) + 'static) {
+    cx.defer(move |cx| {
+        if let Some(window) = cx.active_window() {
+            window.update(cx, |_, window, _| f(window)).ok();
         }
     });
 }
@@ -95,13 +103,11 @@ fn register_actions(cx: &mut App) {
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &Minimize, cx| with_workspace(cx, |_, window, _| window.minimize_window()));
-    cx.on_action(|_: &Zoom, cx| with_workspace(cx, |_, window, _| window.zoom_window()));
+    cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window| window.minimize_window()));
+    cx.on_action(|_: &Zoom, cx| with_active_window(cx, |window| window.zoom_window()));
     cx.on_action(|_: &CloseWindow, cx| {
-        with_workspace(cx, |workspace, window, _| {
-            workspace.flush_settings();
-            window.remove_window();
-        })
+        with_workspace(cx, |workspace, _, _| workspace.flush_settings());
+        with_active_window(cx, |window| window.remove_window());
     });
 
     command::<About>(cx, Command::About);
@@ -247,7 +253,11 @@ fn main() {
             )
             .detach_and_log_err(cx);
             cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+                let main_open = cx
+                    .windows()
+                    .into_iter()
+                    .any(|window| window.downcast::<Workspace>().is_some());
+                if !main_open {
                     cx.quit();
                 }
             })
