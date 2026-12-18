@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseMoveEvent, Pixels, Point, ScrollStrategy,
-    SharedString, Size,
-    UniformListScrollHandle, Window, WindowBounds, px,
+    AnyWindowHandle, AppContext, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent,
+    MouseMoveEvent, Pixels, Point, ScrollStrategy, SharedString, Size, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowOptions, point, px, size,
 };
 
 use crate::sampler::{ProcRow, Sampler, Snapshot};
@@ -281,6 +281,7 @@ pub enum Command {
 pub enum MenuAction {
     Run(Command),
     Inspect,
+    Popup(u32),
     Expand(u32),
     Branch(u32, bool),
     Pin(SharedString),
@@ -427,7 +428,39 @@ pub struct Palette {
     pub selected: usize,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum InspectorTab {
+    Info,
+    Children,
+    Tool(Tool),
+}
+
+pub struct Popup {
+    pub history: SelectedHistory,
+    pub confirm: Option<libc::c_int>,
+    pub tab: InspectorTab,
+    pub lines: Vec<SharedString>,
+    pub widest: usize,
+    pub running: bool,
+    pub scroll: UniformListScrollHandle,
+    generation: u64,
+    window: Option<AnyWindowHandle>,
+}
+
+impl SelectedHistory {
+    fn record(&mut self, row: &ProcRow) {
+        push(&mut self.cpu, row.cpu);
+        push(&mut self.mem, row.mem as f32);
+        push(&mut self.disk, row.disk_read + row.disk_write);
+        push(&mut self.net, row.net_down + row.net_up);
+        self.peak_cpu = self.peak_cpu.max(row.cpu);
+        self.peak_mem = self.peak_mem.max(row.mem);
+    }
+}
+
 pub struct Workspace {
+    pub popups: HashMap<u32, Popup>,
+    pub inspector_tab: InspectorTab,
     pub snapshot: Snapshot,
     pub view: Vec<ViewRow>,
     pub matching: usize,
@@ -508,6 +541,7 @@ impl Workspace {
                     .await;
                 let Ok(next) = this.update(cx, |this, cx| {
                     if !this.paused {
+                        this.prune_popups(cx);
                         this.apply(snapshot);
                         cx.notify();
                     }
@@ -575,6 +609,8 @@ impl Workspace {
             },
             palette: None,
             pinned: load_pins(),
+            popups: HashMap::new(),
+            inspector_tab: InspectorTab::Info,
             confirm_quit: true,
             hidden_graphs: Vec::new(),
             dialog: None,
@@ -757,6 +793,7 @@ impl Workspace {
         let name = row.name.clone();
         let mut entries = vec![
             MenuEntry::new("Inspect", MenuAction::Inspect),
+            MenuEntry::new("Inspect in New Window", MenuAction::Popup(pid)),
             MenuEntry::new("Sample", MenuAction::Run(Command::Sample)),
         ];
         if let Some(view) = self.view.iter().find(|v| self.snapshot.rows[v.ix].pid == pid)
@@ -842,6 +879,7 @@ impl Workspace {
         match action {
             MenuAction::Run(command) => self.run(command, cx),
             MenuAction::Inspect => self.right.open = true,
+            MenuAction::Popup(pid) => self.open_popup(pid, cx),
             MenuAction::Expand(pid) => self.toggle_expanded(pid),
             MenuAction::Branch(pid, open) => self.set_branch(pid, open),
             MenuAction::Pin(name) => {
@@ -905,23 +943,13 @@ impl Workspace {
         self.counts = counts;
         self.snapshot = snapshot;
 
-        match self.selected_row().map(|row| {
-            (
-                row.cpu,
-                row.mem,
-                row.disk_read + row.disk_write,
-                row.net_down + row.net_up,
-            )
-        }) {
-            Some((cpu, mem, disk, net)) => {
-                let history = &mut self.selected_history;
-                push(&mut history.cpu, cpu);
-                push(&mut history.mem, mem as f32);
-                push(&mut history.disk, disk);
-                push(&mut history.net, net);
-                history.peak_cpu = history.peak_cpu.max(cpu);
-                history.peak_mem = history.peak_mem.max(mem);
+        for (pid, popup) in self.popups.iter_mut() {
+            if let Some(row) = self.snapshot.rows.iter().find(|row| row.pid == *pid) {
+                popup.history.record(row);
             }
+        }
+        match self.selected_row().cloned() {
+            Some(row) => self.selected_history.record(&row),
             None => {
                 self.selected = None;
                 self.confirm = None;
@@ -1021,6 +1049,196 @@ impl Workspace {
             if expanded {
                 push_sorted(&mut stack, &children[ix], depth + 1);
             }
+        }
+    }
+
+    pub fn open_popup(&mut self, pid: u32, cx: &mut Context<Self>) {
+        if let Some(popup) = self.popups.get(&pid) {
+            if let Some(window) = popup.window {
+                window
+                    .update(cx, |_, window, _| window.activate_window())
+                    .ok();
+            }
+            return;
+        }
+        let Some(row) = self.row_by_pid(pid) else {
+            return;
+        };
+        let title: SharedString = format!("{} ({pid})", row.name).into();
+        let mut history = SelectedHistory::default();
+        history.record(row);
+        self.popups.insert(
+            pid,
+            Popup {
+                history,
+                confirm: None,
+                tab: InspectorTab::Info,
+                lines: Vec::new(),
+                widest: 0,
+                running: false,
+                scroll: UniformListScrollHandle::new(),
+                generation: 0,
+                window: None,
+            },
+        );
+        let workspace = cx.entity();
+        let offset = (self.popups.len() as f32 - 1.) * 24.;
+        let mut bounds = Bounds::centered(None, size(px(510.), px(640.)), cx);
+        bounds.origin = bounds.origin + point(px(offset), px(offset));
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(300.), px(320.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(title.clone()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(9.), px(8.))),
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let view = cx.new(|cx| crate::popup::InspectorPopup::new(workspace, pid, title, cx));
+                window.focus(&view.read(cx).focus.clone(), cx);
+                view
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            this.update(cx, |this, _| match opened {
+                Ok(handle) => {
+                    if let Some(popup) = this.popups.get_mut(&pid) {
+                        popup.window = Some(handle.into());
+                    }
+                }
+                Err(_) => {
+                    this.popups.remove(&pid);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn prune_popups(&mut self, cx: &mut Context<Self>) {
+        if self.popups.is_empty() {
+            return;
+        }
+        let open = cx.windows();
+        self.popups
+            .retain(|_, popup| popup.window.is_none_or(|window| open.contains(&window)));
+    }
+
+    pub fn inspector_action(
+        &mut self,
+        pid: u32,
+        popup: bool,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) {
+        if !popup {
+            return self.run(command, cx);
+        }
+        match command {
+            Command::Quit | Command::ForceQuit => {
+                let signal = if command == Command::Quit {
+                    libc::SIGTERM
+                } else {
+                    libc::SIGKILL
+                };
+                if !self.confirm_quit {
+                    self.send_signal(pid, signal);
+                } else if let Some(popup) = self.popups.get_mut(&pid) {
+                    popup.confirm = Some(signal);
+                }
+            }
+            Command::TogglePin => {
+                if let Some(name) = self.row_by_pid(pid).map(|r| r.name.clone()) {
+                    match self.pinned.iter().position(|p| *p == name) {
+                        Some(ix) => {
+                            self.pinned.remove(ix);
+                        }
+                        None => self.pinned.push(name),
+                    }
+                    save_pins(&self.pinned);
+                }
+            }
+            Command::Sample => {
+                self.set_inspector_tab(pid, true, InspectorTab::Tool(Tool::Sample), cx)
+            }
+            _ => {
+                self.select(Some(pid), cx);
+                self.run(command, cx);
+            }
+        }
+    }
+
+    pub fn set_inspector_tab(
+        &mut self,
+        pid: u32,
+        popup: bool,
+        tab: InspectorTab,
+        cx: &mut Context<Self>,
+    ) {
+        if !popup {
+            self.inspector_tab = tab;
+            return;
+        }
+        let Some(state) = self.popups.get_mut(&pid) else {
+            return;
+        };
+        state.tab = tab;
+        match tab {
+            InspectorTab::Tool(Tool::Sample) => {
+                state.generation += 1;
+                state.running = false;
+                state.lines.clear();
+            }
+            InspectorTab::Tool(tool) => self.run_popup_tool(pid, tool, cx),
+            _ => {}
+        }
+    }
+
+    pub fn run_popup_tool(&mut self, pid: u32, tool: Tool, cx: &mut Context<Self>) {
+        let Some(state) = self.popups.get_mut(&pid) else {
+            return;
+        };
+        state.generation += 1;
+        state.running = true;
+        state.lines.clear();
+        let generation = state.generation;
+        cx.spawn(async move |this, cx| {
+            let lines = cx
+                .background_executor()
+                .spawn(async move { tools::run(tool, pid) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(state) = this.popups.get_mut(&pid)
+                    && state.generation == generation
+                {
+                    state.widest = widest(&lines);
+                    state.lines = lines;
+                    state.running = false;
+                    state.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn inspector_confirm(&mut self, pid: u32, popup: bool, accept: bool) {
+        if !popup {
+            if accept {
+                self.confirm_signal();
+            } else {
+                self.confirm = None;
+            }
+            return;
+        }
+        let signal = self.popups.get_mut(&pid).and_then(|p| p.confirm.take());
+        if accept && let Some(signal) = signal {
+            self.send_signal(pid, signal);
         }
     }
 
@@ -1240,10 +1458,16 @@ impl Workspace {
         let Some(signal) = self.confirm.take() else {
             return;
         };
-        let Some(row) = self.selected_row() else {
+        let Some(pid) = self.selected else {
             return;
         };
-        let (pid, name) = (row.pid, row.name.clone());
+        self.send_signal(pid, signal);
+    }
+
+    fn send_signal(&mut self, pid: u32, signal: libc::c_int) {
+        let Some(name) = self.row_by_pid(pid).map(|row| row.name.clone()) else {
+            return;
+        };
         if pid <= 1 {
             self.status = Some(format!("Refusing to signal {name} ({pid})").into());
             return;

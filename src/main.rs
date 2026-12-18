@@ -3,6 +3,7 @@ compile_error!("utop only supports macOS");
 
 mod gpu;
 mod net;
+mod popup;
 mod render;
 mod sampler;
 mod settings;

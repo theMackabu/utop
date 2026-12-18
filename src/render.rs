@@ -1032,8 +1032,8 @@ let tabs: Vec<_> = self
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                     this.select(Some(pid), cx);
-                    if event.click_count == 2 {
-                        this.right.open = true;
+                    if event.click_count == 2 && !this.right.open {
+                        this.open_popup(pid, cx);
                     }
                     cx.notify();
                 }),
@@ -1254,7 +1254,7 @@ let tabs: Vec<_> = self
 
     fn render_right(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.selected_row() {
-            Some(row) => self.render_inspector(row, cx).into_any_element(),
+            Some(row) => self.render_inspector(row, false, cx).into_any_element(),
             None => div()
                 .p_3()
                 .text_color(rgb(MUTED))
@@ -1286,12 +1286,30 @@ let tabs: Vec<_> = self
             .child(self.resize_handle(Side::Right, cx))
     }
 
+    pub fn render_popup(&self, pid: u32, cx: &mut Context<Self>) -> gpui::AnyElement {
+        match self.row_by_pid(pid) {
+            Some(row) => self.render_inspector(row, true, cx).into_any_element(),
+            None => div()
+                .p_3()
+                .text_color(rgb(MUTED))
+                .child("This process has ended.")
+                .into_any_element(),
+        }
+    }
+
     fn render_inspector(
         &self,
         row: &crate::sampler::ProcRow,
+        popup: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let history = &self.selected_history;
+        let target = row.pid;
+        let in_popup = self.popups.get(&target).filter(|_| popup);
+        let history = in_popup.map_or(&self.selected_history, |p| &p.history);
+        let confirm = match in_popup {
+            Some(popup) => popup.confirm,
+            None => self.confirm,
+        };
         let section = || {
             div()
                 .flex()
@@ -1363,7 +1381,7 @@ let tabs: Vec<_> = self
         children.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
         let pinned = self.is_pinned(&row.name);
 
-        let actions = match self.confirm {
+        let actions = match confirm {
             Some(signal) => {
                 let force = signal == libc::SIGKILL;
                 div()
@@ -1389,14 +1407,14 @@ let tabs: Vec<_> = self
                                     .bg(rgb(RED))
                                     .text_color(rgb(BG))
                                     .child(key_hint("↵"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_signal();
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.inspector_confirm(target, popup, true);
                                         cx.notify();
                                     })),
                             )
                             .child(button("cancel", "Cancel").child(key_hint("esc")).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.confirm = None;
+                                cx.listener(move |this, _, _, cx| {
+                                    this.inspector_confirm(target, popup, false);
                                     cx.notify();
                                 }),
                             )),
@@ -1404,8 +1422,8 @@ let tabs: Vec<_> = self
             }
             None => {
                 let action = |id: &'static str, title: &'static str, command: Command, cx: &mut Context<Self>| {
-                    button(id, title).flex_grow(1.).justify_center().px(px(8.)).on_click(cx.listener(move |this, _, _, cx| {
-                        this.run(command, cx);
+                    button(id, title).on_click(cx.listener(move |this, _, _, cx| {
+                        this.inspector_action(target, popup, command, cx);
                         cx.notify();
                     }))
                 };
@@ -1418,7 +1436,7 @@ let tabs: Vec<_> = self
                         action("force-quit", "Force Quit", Command::ForceQuit, cx)
                             .text_color(rgb(RED)),
                     )
-                    .child(action("sample", "Sample", Command::Sample, cx))
+                    .children((!popup).then(|| action("sample", "Sample", Command::Sample, cx)))
                     .child(action(
                         "pin",
                         if pinned { "Unpin" } else { "Pin" },
@@ -1428,123 +1446,272 @@ let tabs: Vec<_> = self
             }
         };
 
-        div()
-            .id("inspector")
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
+        let header = div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
+            .gap_1()
+            .p_3()
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_3()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(row.name.clone()),
-                            )
-                            .child(mono_text(row.pid.to_string()).text_color(rgb(MUTED))),
+                            .truncate()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(row.name.clone()),
                     )
-                    .child(
-                        mono_text(if row.exe.is_empty() {
-                            SharedString::from("path unavailable (owned by another user)")
-                        } else {
-                            row.exe.clone()
-                        })
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(rgb(MUTED)),
-                    )
-                    .child(div().pt_2().child(actions))
-                    .when(row.restricted, |el| {
-                        el.child(
-                            div()
-                                .pt_2()
-                                .text_size(px(12.))
-                                .text_color(rgb(YELLOW))
-                                .child("Owned by another user. CPU, memory, threads and disk figures need root: run utop with sudo to see them."),
-                        )
-                    }),
+                    .child(mono_text(row.pid.to_string()).text_color(rgb(MUTED))),
             )
-            .child(graph(
-                "CPU",
-                format!("{:.1}%", row.cpu),
-                format!("peak {:.1}%", history.peak_cpu),
-                history.cpu.iter().copied().collect(),
-                cpu_max,
-                ACCENT,
-            ))
-            .child(graph(
-                "Memory",
-                bytes(row.mem),
-                format!("peak {}", bytes(history.peak_mem)),
-                history.mem.iter().copied().collect(),
-                mem_max,
-                GREEN,
-            ))
-            .child(graph(
-                "Disk",
-                format!("R {}", rate(row.disk_read)),
-                format!("W {}", rate(row.disk_write)),
-                history.disk.iter().copied().collect(),
-                disk_max,
-                YELLOW,
-            ))
-            .child(graph(
-                "Network",
-                format!("↓ {}", rate(row.net_down)),
-                format!("↑ {}", rate(row.net_up)),
-                history.net.iter().copied().collect(),
-                net_max,
-                ACCENT,
-            ))
             .child(
-                section()
-                    .child(pair("User", row.user.to_string()))
-                    .child(pair(
-                        "Threads",
-                        if row.threads == 0 {
-                            "–".into()
-                        } else {
-                            row.threads.to_string()
-                        },
-                    ))
-                    .child(pair("Started", local_time(row.start_time)))
-                    .child(pair("CPU time", cpu_time(row.cpu_time_ms)))
-                    .child(pair("GPU", format!("{:.1}%", row.gpu))),
+                mono_text(if row.exe.is_empty() {
+                    SharedString::from("path unavailable (owned by another user)")
+                } else {
+                    row.exe.clone()
+                })
+                .truncate()
+                .text_size(px(11.5))
+                .text_color(rgb(MUTED)),
             )
-            .when_some(parent, |el, (parent_pid, name)| {
+            .child(div().pt_2().child(actions))
+            .when(row.restricted, |el| {
                 el.child(
-                    section()
-                        .child(label("Parent"))
-                        .child(link(0, parent_pid, name, parent_pid.to_string(), cx)),
+                    div()
+                        .pt_2()
+                        .text_size(px(12.))
+                        .text_color(rgb(YELLOW))
+                        .child("Owned by another user. CPU, memory, threads and disk figures need root: run utop with sudo to see them."),
                 )
-            })
-            .when(!children.is_empty(), |el| {
-                el.child(
+            });
+
+        let tab = in_popup.map_or(self.inspector_tab, |p| p.tab);
+        let mut tabs = vec![
+            (InspectorTab::Info, SharedString::from("Info")),
+            (
+                InspectorTab::Children,
+                format!("Children · {}", children.len()).into(),
+            ),
+        ];
+        if popup {
+            tabs.extend(
+                Tool::ALL
+                    .into_iter()
+                    .map(|tool| (InspectorTab::Tool(tool), tool.title().into())),
+            );
+        }
+        let tab_bar = div().flex_shrink_0().px_3().pb_2().flex().child(
+            div()
+                .flex()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(BG))
+                .children(tabs.into_iter().enumerate().map(|(ix, (kind, title))| {
+                    let on = kind == tab;
+                    div()
+                        .id(("inspector-tab", ix))
+                        .h(px(22.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .when(on, |el| el.bg(rgb(ELEVATED)))
+                        .when(!on, |el| el.text_color(rgb(MUTED)))
+                        .child(title)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_inspector_tab(target, popup, kind, cx);
+                            cx.notify();
+                        }))
+                })),
+        );
+
+        let content = match tab {
+            InspectorTab::Info => div()
+                .id("inspector")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .child(graph(
+                    "CPU",
+                    format!("{:.1}%", row.cpu),
+                    format!("peak {:.1}%", history.peak_cpu),
+                    history.cpu.iter().copied().collect(),
+                    cpu_max,
+                    ACCENT,
+                ))
+                .child(graph(
+                    "Memory",
+                    bytes(row.mem),
+                    format!("peak {}", bytes(history.peak_mem)),
+                    history.mem.iter().copied().collect(),
+                    mem_max,
+                    GREEN,
+                ))
+                .child(graph(
+                    "Disk",
+                    format!("R {}", rate(row.disk_read)),
+                    format!("W {}", rate(row.disk_write)),
+                    history.disk.iter().copied().collect(),
+                    disk_max,
+                    YELLOW,
+                ))
+                .child(graph(
+                    "Network",
+                    format!("↓ {}", rate(row.net_down)),
+                    format!("↑ {}", rate(row.net_up)),
+                    history.net.iter().copied().collect(),
+                    net_max,
+                    ACCENT,
+                ))
+                .child(
                     section()
-                        .child(label(format!("Children · {}", children.len())))
-                        .children(children.iter().take(50).enumerate().map(|(i, child)| {
-                            link(
-                                1 + i,
-                                child.pid,
-                                child.name.clone(),
-                                format!("{:.1}%", child.cpu),
-                                cx,
-                            )
-                        })),
+                        .child(pair("User", row.user.to_string()))
+                        .child(pair(
+                            "Threads",
+                            if row.threads == 0 {
+                                "–".into()
+                            } else {
+                                row.threads.to_string()
+                            },
+                        ))
+                        .child(pair("Started", local_time(row.start_time)))
+                        .child(pair("CPU time", cpu_time(row.cpu_time_ms)))
+                        .child(pair("GPU", format!("{:.1}%", row.gpu))),
                 )
-            })
+                .when_some(parent, |el, (parent_pid, name)| {
+                    el.child(
+                        section()
+                            .child(label("Parent"))
+                            .child(link(0, parent_pid, name, parent_pid.to_string(), cx)),
+                    )
+                })
+                .into_any_element(),
+            InspectorTab::Children if children.is_empty() => div()
+                .flex_1()
+                .p_3()
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .text_color(rgb(MUTED))
+                .child("No child processes.")
+                .into_any_element(),
+            InspectorTab::Children => div()
+                .id("inspector-children")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .children(children.iter().take(500).enumerate().map(|(i, child)| {
+                    link(
+                        1 + i,
+                        child.pid,
+                        child.name.clone(),
+                        format!("{:.1}%", child.cpu),
+                        cx,
+                    )
+                }))
+                .into_any_element(),
+            InspectorTab::Tool(tool) => {
+                let state = in_popup;
+                let running = state.is_some_and(|p| p.running);
+                let count = state.map_or(0, |p| p.lines.len());
+                let toolbar = div()
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_3()
+                    .pr_1()
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child(div().flex_1().child(if running {
+                        match tool {
+                            Tool::Sample => "Sampling for one second…",
+                            _ => "Loading…",
+                        }
+                    } else if tool == Tool::Sample && count == 0 {
+                        "Record one second of this process's activity"
+                    } else {
+                        tool.title()
+                    }))
+                    .child(if tool == Tool::Sample {
+                        button("popup-tool-run", "Sample")
+                            .h(px(22.))
+                            .text_color(rgb(TEXT))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_popup_tool(target, tool, cx);
+                                cx.notify();
+                            }))
+                    } else {
+                        icon_button("popup-tool-run", "refresh", false).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.run_popup_tool(target, tool, cx);
+                                cx.notify();
+                            },
+                        ))
+                    });
+                let list = uniform_list(
+                    "popup-tool-output",
+                    count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, _| {
+                        let lines = this.popups.get(&target).map(|p| &p.lines);
+                        range
+                            .filter_map(|ix| lines.and_then(|lines| lines.get(ix)).cloned())
+                            .map(|line| {
+                                div()
+                                    .px_3()
+                                    .h(px(18.))
+                                    .font_family(mono())
+                                    .text_size(px(12.))
+                                    .whitespace_nowrap()
+                                    .child(line)
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .size_full()
+                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .with_width_from_item(Some(state.map_or(0, |p| p.widest)));
+                let list = match state {
+                    Some(popup) => list.track_scroll(&popup.scroll),
+                    None => list,
+                };
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(toolbar)
+                    .child(div().flex_1().min_h(px(0.)).py_1().bg(rgb(BG)).child(list))
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(tab_bar)
+            .child(content)
     }
 
     fn render_context_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2162,7 +2329,7 @@ fn percent_cell(column: Column, value: f32) -> Div {
     )
 }
 
-fn window_drag(el: Div) -> Div {
+pub(crate) fn window_drag(el: Div) -> Div {
     el.on_mouse_down(MouseButton::Left, |event, window, _| {
         if event.click_count == 2 {
             window.titlebar_double_click();
